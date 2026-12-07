@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.2](https://github.com/susiteemu/katsanto/compare/v1.6.1...v1.6.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* request playback as the VISIONOS client ([3c4baad](https://github.com/susiteemu/katsanto/commit/3c4baad850d20bd5cfda2f9aea38fdc51988f10e))
+* request playback as the VISIONOS client ([25133df](https://github.com/susiteemu/katsanto/commit/25133df288ce386f3a18d1973a553cf79fdf5e52))
+
 ## [1.6.1](https://github.com/susiteemu/katsanto/compare/v1.6.0...v1.6.1) (2026-11-24)
 
 
