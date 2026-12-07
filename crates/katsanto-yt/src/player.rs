@@ -1,10 +1,15 @@
 //! Video playback data straight from Innertube.
 //!
-//! Mirrors what Invidious Companion does: the `TVHTML5_SIMPLY` client (the WEB
-//! client only offers server-side ABR streams without URLs), `n`/signature
-//! challenges solved with yt-dlp's ejs solver, and a session PO token from
-//! `rustypipe-botguard` appended to every stream URL. Without the token
-//! googlevideo stops serving after the first ~2.6 MB.
+//! Like yt-dlp, asks the `VISIONOS` client first: its stream URLs need neither a
+//! PO token nor `n`/signature solving. It cannot play "made for kids" videos;
+//! for those (and anything else it has no formats for) we fall back to the
+//! `TVHTML5_SIMPLY` client (the WEB client only offers server-side ABR streams
+//! without URLs), with challenges solved by yt-dlp's ejs solver and a session
+//! PO token from `rustypipe-botguard` appended to every stream URL. Without a
+//! token YouTube accepts googlevideo requests only for the first minute or so.
+//!
+//! As of December 2026 YouTube rejects the tokens minted by rustypipe-botguard,
+//! so the fallback only plays about a minute.
 
 use std::{
     collections::HashMap,
@@ -24,11 +29,46 @@ use crate::{
     source::{YtError, YtResult},
 };
 
-/// Used for all requests, including the stream downloads by the proxy.
+/// Used for all requests, including the stream downloads by the proxy, except
+/// for those made as a client with its own user agent.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
-const CLIENT_NAME: &str = "TVHTML5_SIMPLY";
-const CLIENT_ID: &str = "75";
-const CLIENT_VERSION: &str = "1.0";
+
+/// An Innertube client we request player data as.
+struct InnertubeClient {
+    name: &'static str,
+    id: &'static str,
+    version: &'static str,
+    /// For the player request and for the stream URLs it returns.
+    user_agent: &'static str,
+    /// Device fields sent in the request context.
+    device: &'static [(&'static str, &'static str)],
+    /// Stream URLs need the PO token and solved challenges.
+    needs_player_js: bool,
+}
+
+/// Apple Vision Pro app, as defined by yt-dlp. No PO token, no player.js.
+const VISIONOS: InnertubeClient = InnertubeClient {
+    name: "VISIONOS",
+    id: "101",
+    version: "1.02",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    device: &[
+        ("deviceMake", "Apple"),
+        ("deviceModel", "RealityDevice17,1"),
+        ("osName", "visionOS"),
+        ("osVersion", "26.5.23O471"),
+    ],
+    needs_player_js: false,
+};
+
+const TV_SIMPLY: InnertubeClient = InnertubeClient {
+    name: "TVHTML5_SIMPLY",
+    id: "75",
+    version: "1.0",
+    user_agent: USER_AGENT,
+    device: &[],
+    needs_player_js: true,
+};
 
 /// How often to check whether YouTube rolled out a new player.js.
 const PLAYER_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
@@ -95,17 +135,27 @@ impl PlayerClient {
     }
 
     pub async fn playback(&self, video_id: &str) -> YtResult<Playback> {
-        let (session, player) = tokio::try_join!(self.session(), self.player_js())?;
-        let resp = self.player_request(video_id, &session, &player).await?;
-        match self.build_playback(resp, &session, &player).await {
+        match self.playback_as(&VISIONOS, video_id).await {
+            Err(YtError::Unavailable(msg)) => {
+                tracing::debug!(%msg, "no formats from {}, trying {}", VISIONOS.name, TV_SIMPLY.name);
+                self.playback_as(&TV_SIMPLY, video_id).await
+            }
+            res => res,
+        }
+    }
+
+    async fn playback_as(&self, client: &InnertubeClient, video_id: &str) -> YtResult<Playback> {
+        let session = self.session().await?;
+        let resp = self.player_request(client, video_id, &session).await?;
+        match self.build_playback(client, resp, &session).await {
             // A token or session that YouTube no longer accepts shows up as a
             // bot check; start over with a new session once.
             Err(YtError::Blocked(msg)) => {
                 tracing::info!(%msg, "player request blocked, renewing session");
                 *self.session.lock().await = None;
                 let session = self.session().await?;
-                let resp = self.player_request(video_id, &session, &player).await?;
-                self.build_playback(resp, &session, &player).await
+                let resp = self.player_request(client, video_id, &session).await?;
+                self.build_playback(client, resp, &session).await
             }
             res => res,
         }
@@ -127,33 +177,38 @@ impl PlayerClient {
 
     async fn player_request(
         &self,
+        client: &InnertubeClient,
         video_id: &str,
         session: &Session,
-        player: &PlayerJs,
     ) -> YtResult<PlayerResponse> {
-        let body = json!({
-            "context": {
-                "client": {
-                    "clientName": CLIENT_NAME,
-                    "clientVersion": CLIENT_VERSION,
-                    "hl": "en",
-                    "gl": "US",
-                    "visitorData": session.visitor_data,
-                }
-            },
+        let mut context = json!({
+            "clientName": client.name,
+            "clientVersion": client.version,
+            "hl": "en",
+            "gl": "US",
+            "visitorData": session.visitor_data,
+        });
+        for (k, v) in client.device {
+            context[*k] = json!(v);
+        }
+        let mut body = json!({
+            "context": { "client": context },
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
-            "playbackContext": {
-                "contentPlaybackContext": { "signatureTimestamp": player.sts }
-            },
         });
+        if client.needs_player_js {
+            let player = self.player_js().await?;
+            body["playbackContext"] =
+                json!({ "contentPlaybackContext": { "signatureTimestamp": player.sts } });
+        }
         let res = self
             .http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", client.user_agent)
             .header("X-Goog-Visitor-Id", &session.visitor_data)
-            .header("X-Youtube-Client-Name", CLIENT_ID)
-            .header("X-Youtube-Client-Version", CLIENT_VERSION)
+            .header("X-Youtube-Client-Name", client.id)
+            .header("X-Youtube-Client-Version", client.version)
             .header("Origin", "https://www.youtube.com")
             .json(&body)
             .send()
@@ -168,9 +223,9 @@ impl PlayerClient {
 
     async fn build_playback(
         &self,
+        client: &InnertubeClient,
         resp: PlayerResponse,
         session: &Session,
-        player: &PlayerJs,
     ) -> YtResult<Playback> {
         check_playability(&resp.playability_status)?;
         let details = resp
@@ -213,12 +268,18 @@ impl PlayerClient {
         n.dedup();
         sig.sort();
         sig.dedup();
-        let solved = self.solver.solve(&player.preprocessed, &n, &sig).await?;
+        let solved = if n.is_empty() && sig.is_empty() {
+            crate::solver::Solutions::default()
+        } else {
+            let player = self.player_js().await?;
+            self.solver.solve(&player.preprocessed, &n, &sig).await?
+        };
+        let po_token = client.needs_player_js.then_some(session.po_token.as_str());
 
         let streams = formats
             .into_iter()
             .filter_map(|(f, muxed, raw)| {
-                let url = raw.finish(&solved, &session.po_token)?;
+                let url = raw.finish(&solved, po_token)?;
                 Some(stream_from(f, muxed, url))
             })
             .filter(|s| !is_drc(&s.url))
@@ -269,9 +330,9 @@ impl PlayerClient {
                     url: t.base_url,
                 })
                 .collect(),
-            hls_manifest_url: hls.map(|u| finish_hls(u, &solved, &session.po_token)),
+            hls_manifest_url: hls.map(|u| finish_hls(u, &solved, po_token)),
             valid_until: now + expires_in,
-            user_agent: USER_AGENT.to_owned(),
+            user_agent: client.user_agent.to_owned(),
         })
     }
 
@@ -535,7 +596,7 @@ impl RawUrl {
         })
     }
 
-    fn finish(self, solved: &crate::solver::Solutions, po_token: &str) -> Option<String> {
+    fn finish(self, solved: &crate::solver::Solutions, po_token: Option<&str>) -> Option<String> {
         let n = match &self.n {
             Some(n) => Some(solved.n.get(n)?.clone()),
             None => None,
@@ -562,7 +623,9 @@ impl RawUrl {
             if let Some(sig) = &sig {
                 q.append_pair(&self.sig_param, sig);
             }
-            q.append_pair("pot", po_token);
+            if let Some(pot) = po_token {
+                q.append_pair("pot", pot);
+            }
         }
         Some(url.into())
     }
@@ -819,14 +882,17 @@ fn path_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 /// A live stream's HLS manifest URL, ready for use. Its segments need the same as
 /// stream URLs: the solved `n` and the PO token. Both go into the manifest URL's path,
 /// and the playlists pass them on to every segment.
-fn finish_hls(url: &str, solved: &crate::solver::Solutions, po_token: &str) -> String {
+fn finish_hls(url: &str, solved: &crate::solver::Solutions, po_token: Option<&str>) -> String {
     let mut url = url.trim_end_matches('/').to_owned();
     if let Some(raw) = path_param(&url, "n")
         && let Some(n) = solved.n.get(raw)
     {
         url = url.replacen(&format!("/n/{raw}"), &format!("/n/{n}"), 1);
     }
-    format!("{url}/pot/{po_token}")
+    match po_token {
+        Some(pot) => format!("{url}/pot/{pot}"),
+        None => url,
+    }
 }
 
 #[cfg(test)]
@@ -841,7 +907,7 @@ mod tests {
             "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/raw/sparams/x/";
         assert_eq!(path_param(url, "n"), Some("raw"));
         assert_eq!(
-            finish_hls(url, &solved, "TOKEN"),
+            finish_hls(url, &solved, Some("TOKEN")),
             "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/solved/sparams/x/pot/TOKEN"
         );
         assert_eq!(path_param("https://x/a/1", "n"), None);
@@ -919,10 +985,34 @@ mod tests {
             n: [("NCHALLENGE".into(), "nsolved".into())].into(),
             sig: [("SIGCHALLENGE".into(), "sig/solved=".into())].into(),
         };
-        let url = raw.finish(&solved, "TOKEN").unwrap();
+        let url = raw.finish(&solved, Some("TOKEN")).unwrap();
         assert_eq!(
             url,
             "https://rr1.googlevideo.com/videoplayback?itag=251&ip=1.2.3.4&n=nsolved&sig=sig%2Fsolved%3D&pot=TOKEN"
+        );
+    }
+
+    #[test]
+    fn urls_without_challenges_or_token_stay_as_they_are() {
+        let f: Format = serde_json::from_value(serde_json::json!({
+            "itag": 140, "mimeType": "audio/mp4", "url": "https://x.googlevideo.com/videoplayback?itag=140&sig=abc"
+        }))
+        .unwrap();
+        let url = RawUrl::of(&f)
+            .unwrap()
+            .finish(&Solutions::default(), None)
+            .unwrap();
+        assert_eq!(
+            url,
+            "https://x.googlevideo.com/videoplayback?itag=140&sig=abc"
+        );
+        assert_eq!(
+            finish_hls(
+                "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/",
+                &Solutions::default(),
+                None
+            ),
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1"
         );
     }
 
@@ -935,7 +1025,7 @@ mod tests {
         assert!(
             RawUrl::of(&f)
                 .unwrap()
-                .finish(&Solutions::default(), "T")
+                .finish(&Solutions::default(), Some("T"))
                 .is_none()
         );
     }
